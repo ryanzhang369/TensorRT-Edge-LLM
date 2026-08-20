@@ -99,6 +99,56 @@ private:
     cudaStream_t mStream{nullptr};
 };
 
+
+//! Convert a GPU/CPU rt::Tensor to numpy float32 array.
+py::array_t<float> tensorToNumpy(rt::Tensor const& tensor)
+{
+    Coords const& shape = tensor.getShape();
+    int64_t const volume = shape.volume();
+    if (volume <= 0) return py::array_t<float>();
+
+    // Copy GPU -> host if needed
+    rt::Tensor hostTensor;
+    float const* dataPtr = nullptr;
+    if (tensor.getDeviceType() == rt::DeviceType::kGPU)
+    {
+        hostTensor = rt::Tensor(shape, rt::DeviceType::kCPU, nvinfer1::DataType::kFLOAT, "pybind::tensorToNumpy");
+        // Convert FP16 -> FP32 during copy if needed
+        if (tensor.getDataType() == nvinfer1::DataType::kHALF)
+        {
+            // Use cudaMemcpy + conversion
+            rt::Tensor hostFP16(shape, rt::DeviceType::kCPU, nvinfer1::DataType::kHALF, "pybind::tensorToNumpy::fp16");
+            cudaMemcpy(hostFP16.dataPointer<char>(), tensor.dataPointer<char>(),
+                static_cast<size_t>(volume) * sizeof(__half), cudaMemcpyDeviceToHost);
+            // Convert FP16 to FP32
+            __half const* fp16Ptr = hostFP16.dataPointer<__half>();
+            float* fp32Ptr = hostTensor.dataPointer<float>();
+            for (int64_t i = 0; i < volume; ++i)
+            {
+                fp32Ptr[i] = __half2float(fp16Ptr[i]);
+            }
+        }
+        else
+        {
+            cudaMemcpy(hostTensor.dataPointer<float>(), tensor.dataPointer<char>(),
+                static_cast<size_t>(volume) * sizeof(float), cudaMemcpyDeviceToHost);
+        }
+        dataPtr = hostTensor.dataPointer<float>();
+    }
+    else
+    {
+        dataPtr = tensor.dataPointer<float>();
+    }
+
+    std::vector<ssize_t> npShape;
+    for (int32_t d = 0; d < shape.getNumDims(); ++d)
+        npShape.push_back(static_cast<ssize_t>(shape[d]));
+
+    py::array_t<float> out(npShape);
+    std::memcpy(out.mutable_data(), dataPtr, static_cast<size_t>(volume) * sizeof(float));
+    return out;
+}
+
 //! Unified Python wrapper for LLMInferenceRuntime.
 //! Supports both vanilla decoding (no draft model) and Eagle speculative decoding
 //! through constructor overloading — mirrors the C++ unified runtime.
@@ -131,6 +181,37 @@ public:
         ELLM_CHECK(success, "Failed to handle generation request");
         return response;
     }
+
+    //! Handle request with hidden_states output (for Orin deployment optimization).
+    LLMGenerationResponse handleRequestWithHiddenStates(
+        LLMGenerationRequest const& request, bool outputThinkerEmbeddings = true)
+    {
+        LLMGenerationResponse response;
+        bool const success = mRuntime->handleRequest(request, response, mStream.get(), outputThinkerEmbeddings);
+        ELLM_CHECK(success, "Failed to handle generation request with hidden states");
+        return response;
+    }
+
+    //! Get prefill hidden_states as numpy float32 array [seq_len, hidden_size].
+    py::array_t<float> getHiddenStatesNumpy(int32_t layerIdx = -1)
+    {
+        if (layerIdx < 0)
+        {
+            for (int32_t i = 28; i >= 1; --i)
+            {
+                auto const* t = mRuntime->getBaseModelHiddenStates(i);
+                if (t != nullptr && !t->isEmpty()) return tensorToNumpy(*t);
+            }
+            auto const* t = mRuntime->getBaseModelHiddenStates(0);
+            if (t != nullptr && !t->isEmpty()) return tensorToNumpy(*t);
+            return py::array_t<float>();
+        }
+        auto const* t = mRuntime->getBaseModelHiddenStates(layerIdx);
+        if (t == nullptr || t->isEmpty()) return py::array_t<float>();
+        return tensorToNumpy(*t);
+    }
+
+    int32_t getPrefillLength() const { return mRuntime->getBaseModelPrefillLength(); }
 
     bool captureDecodingCudaGraph()
     {
@@ -461,7 +542,8 @@ PYBIND11_MODULE(_edgellm_runtime, m)
         .def_readwrite("enable_thinking", &LLMGenerationRequest::enableThinking)
         .def_readwrite("disable_spec_decode", &LLMGenerationRequest::disableSpecDecode)
         .def_readwrite("stream_channels", &LLMGenerationRequest::streamChannels)
-        .def_readwrite("num_logprobs", &LLMGenerationRequest::numLogprobs);
+        .def_readwrite("num_logprobs", &LLMGenerationRequest::numLogprobs)
+        .def_readwrite("accept_hidden_layer", &LLMGenerationRequest::acceptHiddenLayer);
 
     py::class_<LLMGenerationResponse>(m, "LLMGenerationResponse")
         .def(py::init<>())
@@ -497,7 +579,16 @@ PYBIND11_MODULE(_edgellm_runtime, m)
             py::return_value_policy::reference_internal)
         .def("get_eagle_generation_metrics", &PyLLMRuntime::getSpecDecodeGenerationMetrics,
             py::return_value_policy::reference_internal) // deprecated alias
-        .def("get_multimodal_metrics", &PyLLMRuntime::getMultimodalMetrics);
+        .def("get_multimodal_metrics", &PyLLMRuntime::getMultimodalMetrics)
+        .def("handle_request_with_hidden_states", &PyLLMRuntime::handleRequestWithHiddenStates,
+            py::arg("request"), py::arg("output_thinker_embeddings") = true,
+            py::call_guard<py::gil_scoped_release>(),
+            "Process request and capture prefill hidden states")
+        .def("get_hidden_states", &PyLLMRuntime::getHiddenStatesNumpy,
+            py::arg("layer_idx") = -1,
+            "Get prefill hidden states as numpy float32 array [seq_len, hidden_size]")
+        .def("get_prefill_length", &PyLLMRuntime::getPrefillLength,
+            "Get the prefill sequence length from the last request");
 
     // ========================================================================
     // Builder: LLM

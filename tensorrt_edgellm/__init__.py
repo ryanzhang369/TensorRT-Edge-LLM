@@ -38,7 +38,8 @@ from .config import ModelConfig, QuantConfig
 from .model import (AutoModel, register_attention_scale_default,
                     register_model, standard_attention_scale)
 # Register model-type-specific implementations
-from .models.gemma4.modeling_gemma4_text import Gemma4ForCausalLM
+# from .models.gemma4.modeling_gemma4_text import Gemma4ForCausalLM
+from .models.qwen2_5_vl.modeling_qwen2_5_vl_text import Qwen25VLLanguageModel
 from .models.nemotron_h.modeling_nemotron_h import NemotronHCausalLM
 from .models.qwen3_5.modeling_qwen3_5_text import Qwen3_5CausalLM
 from .models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeCausalLM
@@ -57,12 +58,13 @@ def _identity_attention_scale(head_dim: int) -> float:
     return 1.0
 
 
-register_model("gemma4", Gemma4ForCausalLM, _identity_attention_scale)
-register_model("gemma4_text", Gemma4ForCausalLM, _identity_attention_scale)
-register_model("gemma4_unified", Gemma4ForCausalLM, _identity_attention_scale)
-register_model("gemma4_unified_text", Gemma4ForCausalLM,
-               _identity_attention_scale)
-register_attention_scale_default("gemma4_assistant", _identity_attention_scale)
+# register_model("gemma4", Gemma4ForCausalLM, _identity_attention_scale)
+# register_model("gemma4_text", Gemma4ForCausalLM, _identity_attention_scale)
+# register_model("gemma4_unified", Gemma4ForCausalLM, _identity_attention_scale)
+# register_model("gemma4_unified_text", Gemma4ForCausalLM,
+#                _identity_attention_scale)
+# register_attention_scale_default("gemma4_assistant", _identity_attention_scale)
+register_model("qwen2_5_vl", Qwen25VLLanguageModel, standard_attention_scale)
 register_model("nemotron_h", NemotronHCausalLM, standard_attention_scale)
 register_model("qwen3_5_text", Qwen3_5CausalLM, standard_attention_scale)
 register_model("qwen3_5_moe_text", Qwen3_5MoeCausalLM,
